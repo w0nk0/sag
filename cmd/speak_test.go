@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/steipete/sag/internal/edge"
 	"github.com/steipete/sag/internal/elevenlabs"
 )
 
@@ -134,6 +135,29 @@ func TestApplyRateAndSpeedInvalidSpeed(t *testing.T) {
 	opts := &speakOptions{speed: 0.3}
 	if err := applyRateAndSpeed(opts); err == nil {
 		t.Fatalf("expected speed validation error")
+	}
+}
+
+func TestEdgeRateFromSpeed(t *testing.T) {
+	if got := edgeRateFromSpeed(1.1); got != "+10%" {
+		t.Fatalf("edgeRateFromSpeed(1.1) = %q, want +10%%", got)
+	}
+	if got := edgeRateFromSpeed(0.85); got != "-15%" {
+		t.Fatalf("edgeRateFromSpeed(0.85) = %q, want -15%%", got)
+	}
+}
+
+func TestBuildEdgeRequestRejectsNonMP3Output(t *testing.T) {
+	cmd := rootCmd
+	cmd.SetArgs(nil)
+	req, err := buildEdgeRequest(cmd, speakOptions{
+		voiceID:    edge.DefaultVoice,
+		outputPath: "out.wav",
+		outputFmt:  "pcm_44100",
+		speed:      1,
+	}, "hello")
+	if err == nil {
+		t.Fatalf("expected output format error, got request %+v", req)
 	}
 }
 

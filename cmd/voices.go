@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/steipete/sag/internal/audio"
+	"github.com/steipete/sag/internal/edge"
 	"github.com/steipete/sag/internal/elevenlabs"
 
 	"github.com/spf13/cobra"
@@ -37,11 +39,14 @@ func init() {
 
 	cmd := &cobra.Command{
 		Use:   "voices",
-		Short: "List available ElevenLabs voices",
+		Short: "List available voices for the selected provider",
 		PreRunE: func(_ *cobra.Command, _ []string) error {
-			return ensureAPIKey()
+			return ensureProviderReady()
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if currentProvider() == providerEdge {
+				return runEdgeVoices(cmd, opts)
+			}
 			hasLabelFilters := false
 			for _, label := range opts.labels {
 				if strings.TrimSpace(label) != "" {
@@ -167,6 +172,92 @@ func init() {
 	cmd.Flags().IntVar(&opts.limit, "limit", opts.limit, "Maximum rows to display (0 = all)")
 	cmd.Flags().BoolVar(&opts.try, "try", false, "Play preview audio for listed voices (requires --search, --query, --label, or --limit)")
 	rootCmd.AddCommand(cmd)
+}
+
+func runEdgeVoices(cmd *cobra.Command, opts voicesOptions) error {
+	if len(opts.labels) > 0 {
+		return errors.New("--label is only supported with --provider elevenlabs")
+	}
+	if opts.try {
+		return errors.New("--try is not supported with --provider edge")
+	}
+
+	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	defer cancel()
+
+	voices, err := edge.ListVoices(ctx)
+	if err != nil {
+		return err
+	}
+
+	if opts.search != "" {
+		voices = filterEdgeVoicesBySearch(voices, opts.search)
+	}
+	if opts.query != "" {
+		voices = rankEdgeVoicesByQuery(voices, opts.query)
+	}
+	if opts.limit > 0 && len(voices) > opts.limit {
+		voices = voices[:opts.limit]
+	}
+	return printEdgeVoicesTable(voices)
+}
+
+func filterEdgeVoicesBySearch(voices []edge.Voice, search string) []edge.Voice {
+	search = strings.ToLower(strings.TrimSpace(search))
+	if search == "" {
+		return voices
+	}
+	filtered := make([]edge.Voice, 0, len(voices))
+	for _, v := range voices {
+		if strings.Contains(strings.ToLower(v.ShortName), search) ||
+			strings.Contains(strings.ToLower(v.FriendlyName), search) ||
+			strings.Contains(strings.ToLower(v.Name), search) ||
+			strings.Contains(strings.ToLower(v.Locale), search) ||
+			strings.Contains(strings.ToLower(v.Gender), search) {
+			filtered = append(filtered, v)
+		}
+	}
+	return filtered
+}
+
+func rankEdgeVoicesByQuery(voices []edge.Voice, query string) []edge.Voice {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return voices
+	}
+	tokens := tokenizeQuery(query)
+	type scored struct {
+		voice edge.Voice
+		score int
+	}
+	scoredVoices := make([]scored, 0, len(voices))
+	queryLower := strings.ToLower(query)
+	for _, v := range voices {
+		fields := strings.ToLower(strings.Join([]string{v.ShortName, v.FriendlyName, v.Name, v.Locale, v.Gender}, " "))
+		score := 0
+		if strings.Contains(fields, queryLower) {
+			score += 8
+		}
+		for _, token := range tokens {
+			if strings.Contains(fields, token) {
+				score += 3
+			}
+		}
+		if score > 0 {
+			scoredVoices = append(scoredVoices, scored{voice: v, score: score})
+		}
+	}
+	sort.SliceStable(scoredVoices, func(i, j int) bool {
+		if scoredVoices[i].score == scoredVoices[j].score {
+			return strings.ToLower(scoredVoices[i].voice.ShortName) < strings.ToLower(scoredVoices[j].voice.ShortName)
+		}
+		return scoredVoices[i].score > scoredVoices[j].score
+	})
+	ranked := make([]edge.Voice, 0, len(scoredVoices))
+	for _, v := range scoredVoices {
+		ranked = append(ranked, v.voice)
+	}
+	return ranked
 }
 
 func filterVoicesByName(voices []elevenlabs.Voice, search string) []elevenlabs.Voice {

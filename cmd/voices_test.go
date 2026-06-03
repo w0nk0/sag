@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/steipete/sag/internal/edge"
 	"github.com/steipete/sag/internal/elevenlabs"
 )
 
@@ -161,6 +162,17 @@ func TestRankVoicesByQuery(t *testing.T) {
 	}
 	if ranked[0].VoiceID != "id2" {
 		t.Fatalf("expected id2 first, got %s", ranked[0].VoiceID)
+	}
+}
+
+func TestFilterEdgeVoicesBySearch(t *testing.T) {
+	voices := []edge.Voice{
+		{ShortName: "en-US-EmmaMultilingualNeural", FriendlyName: "Emma"},
+		{ShortName: "de-DE-ConradNeural", FriendlyName: "Conrad"},
+	}
+	filtered := filterEdgeVoicesBySearch(voices, "emma")
+	if len(filtered) != 1 || filtered[0].ShortName != "en-US-EmmaMultilingualNeural" {
+		t.Fatalf("unexpected edge filter result: %+v", filtered)
 	}
 }
 

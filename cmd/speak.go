@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/steipete/sag/internal/audio"
+	"github.com/steipete/sag/internal/edge"
 	"github.com/steipete/sag/internal/elevenlabs"
 
 	"github.com/spf13/cobra"
@@ -57,13 +59,14 @@ func init() {
 
 	cmd := &cobra.Command{
 		Use:   "speak [text]",
-		Short: "Speak the provided text using ElevenLabs TTS (default: stream to speakers)",
+		Short: "Speak the provided text using the selected TTS provider (default: stream to speakers)",
 		Long:  "If no text argument is provided, the command reads from stdin.\n\nTip: run `sag prompting` for model-specific prompting tips and recommended flag combinations.",
 		Args:  cobra.ArbitraryArgs,
 		PreRunE: func(_ *cobra.Command, _ []string) error {
-			return ensureAPIKey()
+			return ensureProviderReady()
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			provider := currentProvider()
 			if err := applyRateAndSpeed(&opts); err != nil {
 				return err
 			}
@@ -74,28 +77,47 @@ func init() {
 				return err
 			}
 
-			forceVoiceID := cmd.Flags().Changed("voice-id")
-			voiceInput := opts.voiceID
-			if voiceInput == "" {
-				if env := os.Getenv("ELEVENLABS_VOICE_ID"); env != "" {
-					voiceInput = env
-					forceVoiceID = true
-				} else if env := os.Getenv("SAG_VOICE_ID"); env != "" {
-					voiceInput = env
-					forceVoiceID = true
+			if provider == providerElevenLabs {
+				forceVoiceID := cmd.Flags().Changed("voice-id")
+				voiceInput := opts.voiceID
+				if voiceInput == "" {
+					if env := os.Getenv("ELEVENLABS_VOICE_ID"); env != "" {
+						voiceInput = env
+						forceVoiceID = true
+					} else if env := os.Getenv("SAG_VOICE_ID"); env != "" {
+						voiceInput = env
+						forceVoiceID = true
+					}
 				}
-			}
-			client := elevenlabs.NewClient(cfg.APIKey, cfg.BaseURL)
+				client := elevenlabs.NewClient(cfg.APIKey, cfg.BaseURL)
 
-			voiceID, err := resolveVoice(cmd.Context(), client, voiceInput, forceVoiceID)
-			if err != nil {
-				return err
+				voiceID, err := resolveVoice(cmd.Context(), client, voiceInput, forceVoiceID)
+				if err != nil {
+					return err
+				}
+				if voiceID == "" {
+					// Likely printed voices for '?' request.
+					return nil
+				}
+				opts.voiceID = voiceID
+			} else {
+				voiceInput := opts.voiceID
+				if voiceInput == "" {
+					if env := os.Getenv("EDGE_TTS_VOICE"); env != "" {
+						voiceInput = env
+					} else if env := os.Getenv("SAG_EDGE_VOICE"); env != "" {
+						voiceInput = env
+					}
+				}
+				voiceID, err := resolveEdgeVoice(cmd.Context(), voiceInput)
+				if err != nil {
+					return err
+				}
+				if voiceID == "" {
+					return nil
+				}
+				opts.voiceID = voiceID
 			}
-			if voiceID == "" {
-				// Likely printed voices for '?' request.
-				return nil
-			}
-			opts.voiceID = voiceID
 
 			text, err := resolveText(args, opts.inputFile)
 			if err != nil {
@@ -119,29 +141,55 @@ func init() {
 			}
 			defer cancel()
 
-			payload, err := buildTTSRequest(cmd, opts, text)
-			if err != nil {
-				return err
-			}
-
 			start := time.Now()
 			var bytes int64
-			if opts.stream {
-				n, err := streamAndPlay(ctx, client, opts, payload)
-				bytes = n
+			if provider == providerElevenLabs {
+				client := elevenlabs.NewClient(cfg.APIKey, cfg.BaseURL)
+				payload, err := buildTTSRequest(cmd, opts, text)
 				if err != nil {
 					return err
 				}
+				if opts.stream {
+					n, err := streamAndPlay(ctx, client, opts, payload)
+					bytes = n
+					if err != nil {
+						return err
+					}
+				} else {
+					n, err := convertAndPlay(ctx, client, opts, payload)
+					bytes = n
+					if err != nil {
+						return err
+					}
+				}
 			} else {
-				n, err := convertAndPlay(ctx, client, opts, payload)
-				bytes = n
+				req, err := buildEdgeRequest(cmd, opts, text)
 				if err != nil {
 					return err
+				}
+				if opts.stream {
+					n, err := streamAndPlayEdge(ctx, opts, req)
+					bytes = n
+					if err != nil {
+						return err
+					}
+				} else {
+					n, err := convertAndPlayEdge(ctx, opts, req)
+					bytes = n
+					if err != nil {
+						return err
+					}
 				}
 			}
 			if opts.metrics {
+				model := opts.modelID
+				latencyTier := opts.latencyTier
+				if provider == providerEdge {
+					model = "edge"
+					latencyTier = 0
+				}
 				fmt.Fprintf(os.Stderr, "metrics: chars=%d bytes=%d model=%s voice=%s stream=%t latencyTier=%d dur=%s\n",
-					len([]rune(text)), bytes, opts.modelID, opts.voiceID, opts.stream, opts.latencyTier, time.Since(start).Truncate(time.Millisecond))
+					len([]rune(text)), bytes, model, opts.voiceID, opts.stream, latencyTier, time.Since(start).Truncate(time.Millisecond))
 			}
 			return nil
 		},
@@ -368,6 +416,43 @@ func buildTTSRequest(cmd *cobra.Command, opts speakOptions, text string) (eleven
 	}, nil
 }
 
+func buildEdgeRequest(cmd *cobra.Command, opts speakOptions, text string) (edge.Request, error) {
+	if cmd.Flags().Changed("model-id") {
+		return edge.Request{}, errors.New("--model-id is only supported with --provider elevenlabs")
+	}
+	if cmd.Flags().Changed("latency-tier") {
+		return edge.Request{}, errors.New("--latency-tier is only supported with --provider elevenlabs")
+	}
+	for _, name := range []string{"stability", "similarity", "similarity-boost", "style", "speaker-boost", "no-speaker-boost", "seed", "normalize", "lang"} {
+		if cmd.Flags().Changed(name) {
+			return edge.Request{}, fmt.Errorf("--%s is only supported with --provider elevenlabs", name)
+		}
+	}
+
+	if opts.outputFmt != "" && opts.outputFmt != "mp3_44100_128" {
+		return edge.Request{}, fmt.Errorf("edge provider only supports MP3 output, got format %q", opts.outputFmt)
+	}
+	if opts.outputPath != "" {
+		ext := strings.ToLower(filepath.Ext(opts.outputPath))
+		if ext != "" && ext != ".mp3" {
+			return edge.Request{}, fmt.Errorf("edge provider only supports .mp3 output, got %q", opts.outputPath)
+		}
+	}
+
+	return edge.Request{
+		Text:   text,
+		Voice:  opts.voiceID,
+		Rate:   edgeRateFromSpeed(opts.speed),
+		Volume: "+0%",
+		Pitch:  "+0Hz",
+	}, nil
+}
+
+func edgeRateFromSpeed(speed float64) string {
+	percent := int(math.Round((speed - 1.0) * 100))
+	return fmt.Sprintf("%+d%%", percent)
+}
+
 func floatEqualsOneOf(v float64, allowed []float64) bool {
 	const eps = 1e-9
 	for _, a := range allowed {
@@ -520,6 +605,160 @@ func convertAndPlay(ctx context.Context, client *elevenlabs.Client, opts speakOp
 		return n, errors.New("nothing to do: enable --play or provide --output")
 	}
 	return n, nil
+}
+
+func streamAndPlayEdge(ctx context.Context, opts speakOptions, req edge.Request) (int64, error) {
+	resp, err := edge.StreamTTS(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = resp.Close()
+	}()
+
+	writers := make([]io.Writer, 0, 2)
+	var file io.WriteCloser
+	if opts.outputPath != "" {
+		if err := os.MkdirAll(filepath.Dir(opts.outputPath), 0o755); err != nil {
+			return 0, err
+		}
+		file, err = os.Create(opts.outputPath)
+		if err != nil {
+			return 0, err
+		}
+		defer func() {
+			_ = file.Close()
+		}()
+		writers = append(writers, file)
+	}
+
+	if opts.play {
+		player, err := playbackFunc(opts.player)
+		if err != nil {
+			return 0, err
+		}
+		pr, pw := io.Pipe()
+		writers = append(writers, pw)
+		mw := io.MultiWriter(writers...)
+
+		copyErr := make(chan error, 1)
+		copyN := make(chan int64, 1)
+		go func() {
+			n, err := io.Copy(mw, resp)
+			copyN <- n
+			copyErr <- err
+			_ = pw.Close()
+		}()
+
+		playErr := player(ctx, pr)
+		copyNVal := <-copyN
+		copyErrVal := <-copyErr
+		if copyErrVal != nil {
+			return copyNVal, copyErrVal
+		}
+		return copyNVal, playErr
+	}
+
+	if len(writers) == 0 {
+		return 0, errors.New("nothing to do: enable --play or provide --output")
+	}
+
+	n, err := io.Copy(io.MultiWriter(writers...), resp)
+	return n, err
+}
+
+func convertAndPlayEdge(ctx context.Context, opts speakOptions, req edge.Request) (int64, error) {
+	data, err := edge.ConvertTTS(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	n := int64(len(data))
+
+	if opts.outputPath != "" {
+		if err := os.MkdirAll(filepath.Dir(opts.outputPath), 0o755); err != nil {
+			return n, err
+		}
+		if err := os.WriteFile(opts.outputPath, data, 0o644); err != nil {
+			return n, err
+		}
+	}
+
+	if opts.play {
+		player, err := playbackFunc(opts.player)
+		if err != nil {
+			return n, err
+		}
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write(data)
+			_ = pw.Close()
+		}()
+		return n, player(ctx, pr)
+	}
+	if opts.outputPath == "" {
+		return n, errors.New("nothing to do: enable --play or provide --output")
+	}
+	return n, nil
+}
+
+func resolveEdgeVoice(ctx context.Context, voiceInput string) (string, error) {
+	voiceInput = strings.TrimSpace(voiceInput)
+	if voiceInput == "" {
+		fmt.Fprintf(os.Stderr, "defaulting to Edge voice %s\n", edge.DefaultVoice)
+		return edge.DefaultVoice, nil
+	}
+	if voiceInput == "?" {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		voices, err := edge.ListVoices(ctx)
+		if err != nil {
+			return "", err
+		}
+		printEdgeVoicesTable(voices)
+		return "", nil
+	}
+
+	if strings.Contains(voiceInput, "Neural") && !strings.ContainsRune(voiceInput, ' ') {
+		return voiceInput, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	voices, err := edge.ListVoices(ctx)
+	if err != nil {
+		return "", err
+	}
+	query := strings.ToLower(voiceInput)
+	for _, voice := range voices {
+		if strings.ToLower(voice.ShortName) == query || strings.ToLower(voice.FriendlyName) == query || strings.ToLower(voice.Name) == query {
+			fmt.Fprintf(os.Stderr, "using voice %s (%s)\n", voice.FriendlyName, voice.ShortName)
+			return voice.ShortName, nil
+		}
+	}
+	for _, voice := range voices {
+		if strings.Contains(strings.ToLower(voice.ShortName), query) || strings.Contains(strings.ToLower(voice.FriendlyName), query) || strings.Contains(strings.ToLower(voice.Name), query) {
+			fmt.Fprintf(os.Stderr, "using voice %s (%s)\n", voice.FriendlyName, voice.ShortName)
+			return voice.ShortName, nil
+		}
+	}
+	return "", fmt.Errorf("edge voice %q not found; try 'sag --provider edge voices' or -v '?'", voiceInput)
+}
+
+func printEdgeVoicesTable(voices []edge.Voice) error {
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintf(w, "VOICE\tNAME\tLOCALE\tGENDER\n"); err != nil {
+		return err
+	}
+	for _, v := range voices {
+		name := v.FriendlyName
+		if strings.TrimSpace(name) == "" {
+			name = v.Name
+		}
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", v.ShortName, name, v.Locale, v.Gender); err != nil {
+			return err
+		}
+	}
+	return w.Flush()
 }
 
 func resolveVoice(ctx context.Context, client *elevenlabs.Client, voiceInput string, forceID bool) (string, error) {

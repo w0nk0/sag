@@ -1,6 +1,6 @@
-# sag 🗣️ — “Mac-style speech with ElevenLabs”
+# sag 🗣️ — “Mac-style speech with ElevenLabs and Edge”
 
-One-liner TTS that works like `say`: stream to speakers by default, list voices, or save audio files.
+One-liner TTS that works like `say`: stream to speakers by default, list voices, or save audio files. Use ElevenLabs for the full voice/model controls, or Microsoft Edge voices for free no-key speech.
 
 ## Install
 Homebrew (macOS):
@@ -24,14 +24,17 @@ sudo apt install build-essential pkg-config libasound2-dev
 ```
 
 ## Configuration
-- `ELEVENLABS_API_KEY` (required)
+- `--provider elevenlabs|edge` or `SAG_PROVIDER`
+- `ELEVENLABS_API_KEY` (required for `--provider elevenlabs`)
 - `--api-key-file` or `ELEVENLABS_API_KEY_FILE`/`SAG_API_KEY_FILE` to load the key from a file
 - Optional defaults: `ELEVENLABS_VOICE_ID` or `SAG_VOICE_ID`
+- Optional Edge voice defaults: `EDGE_TTS_VOICE` or `SAG_EDGE_VOICE`
 
 ## Usage
 
 Features:
 - macOS `say`-style default: `sag "Hello"` routes to `speak` automatically.
+- Provider switch: `elevenlabs` for API-key-backed synthesis, `edge` for free Microsoft Edge voices.
 - Streaming playback to speakers with optional file output.
 - Voice discovery via `sag voices` and `-v ?`.
 - Speed/rate controls, latency tiers, and format inference from output extension.
@@ -40,6 +43,7 @@ Features:
 Speak (streams audio):
 ```bash
 sag speak -v Roger "Hello world"
+sag --provider edge -v en-US-EmmaMultilingualNeural "Hello world"
 ```
 
 Call it like macOS `say`: omitting the subcommand pipes text to `speak` by default.
@@ -64,6 +68,7 @@ sag speak -v Roger --output out.wav --format pcm_44100 "Wave output"
 ```
 
 Key flags (subset):
+- `--provider` `elevenlabs|edge`
 - `-v, --voice` voice name or ID (`?` to list)
 - `--api-key-file` read API key from a file
 - `-r, --rate` words per minute (maps to ElevenLabs speed; default 175)
@@ -87,6 +92,7 @@ Key flags (subset):
 Voices:
 ```bash
 sag voices --search english --limit 20
+sag --provider edge voices --search en-US --limit 20
 sag voices --search english --limit 5 --try
 sag voices --query "crazy scientist" --limit 5 --try
 sag voices --label accent=british --label use_case=character --limit 10
@@ -149,6 +155,8 @@ ffprobe -v quiet -show_entries format=duration -of csv=p=0 long.mp3
   - Build: `go build ./cmd/sag`
 
 ## Limitations
-- ElevenLabs account and API key required.
+- ElevenLabs still requires an account and API key.
+- Edge mode currently outputs MP3 only and does not support ElevenLabs-only knobs like `--model-id`, `--stability`, `--similarity`, `--style`, `--seed`, `--normalize`, or `--lang`.
+- Edge mode uses Microsoft’s read-aloud service rather than an official public API, so upstream protocol changes may require follow-up fixes.
 - Voice defaults to first available if not provided.
 - Non-mac platforms: playback still works via `go-mp3` + `oto`, but device selection flags are no-ops.
